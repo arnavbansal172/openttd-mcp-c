@@ -114,7 +114,16 @@ static void handle_tools_list(const char *id_raw) {
          "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
         "{\"name\":\"openttd_ping\","
          "\"description\":\"Ping the OpenTTD Admin Port and measure round-trip latency in milliseconds.\","
-         "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+        "{\"name\":\"openttd_best_routes\","
+         "\"description\":\"Query agy_bridge for the top profitable cargo routes on the current map.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}},"
+        "{\"name\":\"openttd_mark_route\","
+         "\"description\":\"Place LOAD and DROP signs on the map via agy_bridge for a cargo route.\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"fx\":{\"type\":\"integer\"},\"fy\":{\"type\":\"integer\"},\"tx\":{\"type\":\"integer\"},\"ty\":{\"type\":\"integer\"},\"cargo\":{\"type\":\"string\"}},\"required\":[\"fx\",\"fy\",\"tx\",\"ty\"]}},"
+        "{\"name\":\"openttd_ai\","
+         "\"description\":\"Manage OpenTTD AIs (list, start, or stop an AI company like AgyCoPilot).\","
+         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"start\",\"stop\"]},\"name\":{\"type\":\"string\"},\"company_id\":{\"type\":\"integer\"}},\"required\":[\"action\"]}}"
         "]}";
     send_rpc_result(id_raw, tools_json);
 }
@@ -392,6 +401,61 @@ static void handle_tools_call(OttdClient *c, const char *id_raw, const char *par
         char text[128];
         snprintf(text, sizeof(text), "{\"pong\":true,\"rtt_ms\":%.3f}", rtt);
         send_tool_text(id_raw, text, false);
+    } else if (strcmp(tool_name, "openttd_best_routes") == 0) {
+        int64_t limit = 4;
+        json_get_i64(args, "limit", &limit);
+        if (limit < 1 || limit > 5) limit = 4;
+        if (!ensure_connected(c, id_raw)) return;
+        char payload[128];
+        snprintf(payload, sizeof(payload), "{\"op\":\"best_routes\",\"limit\":%lld}", (long long)limit);
+        char reply[OTTD_MAX_GS_JSON_LEN];
+        if (!ottd_client_gamescript(c, payload, reply, sizeof(reply), 2000)) {
+            send_tool_text(id_raw, c->last_error[0] ? c->last_error : "GameScript query failed", true);
+            return;
+        }
+        send_tool_text(id_raw, reply[0] ? reply : "{\"sent\":true,\"reply\":null}", false);
+    } else if (strcmp(tool_name, "openttd_mark_route") == 0) {
+        int64_t fx = 0, fy = 0, tx = 0, ty = 0;
+        if (!json_get_i64(args, "fx", &fx) || !json_get_i64(args, "fy", &fy) ||
+            !json_get_i64(args, "tx", &tx) || !json_get_i64(args, "ty", &ty)) {
+            send_tool_text(id_raw, "Missing required coordinates fx, fy, tx, ty", true);
+            return;
+        }
+        char cargo[32] = "CARGO";
+        json_get_string(args, "cargo", cargo, sizeof(cargo));
+        if (!ensure_connected(c, id_raw)) return;
+        char payload[256];
+        snprintf(payload, sizeof(payload),
+                 "{\"op\":\"mark_route\",\"fx\":%lld,\"fy\":%lld,\"tx\":%lld,\"ty\":%lld,\"cargo\":\"%s\"}",
+                 (long long)fx, (long long)fy, (long long)tx, (long long)ty, cargo);
+        char reply[OTTD_MAX_GS_JSON_LEN];
+        if (!ottd_client_gamescript(c, payload, reply, sizeof(reply), 2000)) {
+            send_tool_text(id_raw, c->last_error[0] ? c->last_error : "GameScript mark_route failed", true);
+            return;
+        }
+        send_tool_text(id_raw, reply[0] ? reply : "{\"sent\":true,\"reply\":null}", false);
+    } else if (strcmp(tool_name, "openttd_ai") == 0) {
+        char action[16] = {0};
+        if (!json_get_string(args, "action", action, sizeof(action))) {
+            send_tool_text(id_raw, "Missing required parameter 'action'", true);
+            return;
+        }
+        char cmd[128] = {0};
+        if (strcmp(action, "list") == 0) {
+            snprintf(cmd, sizeof(cmd), "list_ai");
+        } else if (strcmp(action, "start") == 0) {
+            char name[64] = "AgyCoPilot";
+            json_get_string(args, "name", name, sizeof(name));
+            snprintf(cmd, sizeof(cmd), "start_ai %s", name);
+        } else if (strcmp(action, "stop") == 0) {
+            int64_t cid = 1;
+            json_get_i64(args, "company_id", &cid);
+            snprintf(cmd, sizeof(cmd), "stop_ai %lld", (long long)cid);
+        } else {
+            send_tool_text(id_raw, "Invalid action (use list, start, or stop)", true);
+            return;
+        }
+        tool_rcon_exec(c, id_raw, cmd);
     } else {
         send_rpc_error(id_raw, -32601, "Unknown tool");
     }
